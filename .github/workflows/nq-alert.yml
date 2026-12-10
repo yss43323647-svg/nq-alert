@@ -1,7 +1,8 @@
-# 나스닥100 선물(NQ) 15분봉 하락 알림봇
-# 15분봉 하나가 직전 봉 대비 DROP_PCT% 이상 떨어지면 텔레그램으로 알려줍니다.
+# 나스닥100 선물(NQ) 텔레그램 알림봇
+# 1) 30분마다 상승/하락 리포트 + 추정 사유(대형 기술주·금리·달러·VIX·뉴스)
+# 2) 15분봉 하나가 직전 봉 대비 SPIKE_PCT% 이상 오르거나 내리면 급등·급락 알림
 # 필요한 시크릿: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-name: 나스닥 선물 하락 알림
+name: 나스닥 선물 알림봇
 
 on:
   schedule:
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       test:
-        description: "텔레그램으로 연결 테스트 메시지 보내기"
+        description: "텔레그램으로 연결 테스트 + 리포트 예시 보내기"
         type: boolean
         default: true
 
@@ -23,36 +24,44 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
 
-      - name: 15분봉 확인
+      - name: 시세 확인과 알림
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DROP_PCT: "0.3"          # 알림 기준(%). 바꾸려면 이 숫자만 수정
+          SPIKE_PCT: "0.3"         # 급등·급락 기준(%). 15분봉 하나가 이만큼 움직이면 알림
+          REPORT_MINUTES: "30"     # 리포트 간격(분). 30 또는 60 추천
           SYMBOL: "NQ=F"
           TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
         run: |
           python3 - <<'PY'
           #!/usr/bin/env python3
-          """나스닥100 선물(NQ=F) 15분봉 하락 알림 -> 텔레그램.
+          """나스닥100 선물(NQ=F) 텔레그램 알림봇.
 
-          15분봉 하나가 직전 봉 종가 대비 DROP_PCT% 이상 떨어져 마감하면 텔레그램으로 알려줍니다.
-          같은 봉으로 두 번 알리지 않도록 state.json 에 마지막 알림 시각을 저장합니다.
+          1) 30분 리포트: 30분마다 상승/하락과 추정 사유(대형 기술주·금리·달러·VIX·뉴스)를 보냅니다.
+          2) 급등·급락 알림: 15분봉 하나가 직전 봉 대비 SPIKE_PCT% 이상 움직이면 알려줍니다.
+          같은 내용을 두 번 보내지 않도록 state.json 에 마지막으로 보낸 시각을 저장합니다.
           """
+          import html
           import json
           import os
+          import re
           import sys
           import time
           import urllib.error
           import urllib.parse
           import urllib.request
+          import xml.etree.ElementTree as ET
           from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
 
           SYMBOL = os.environ.get("SYMBOL", "NQ=F")
-          DROP_PCT = float(os.environ.get("DROP_PCT", "0.3") or "0.3")
+          SPIKE_PCT = float(os.environ.get("SPIKE_PCT") or os.environ.get("DROP_PCT") or "0.3")
+          REPORT_MIN = int(os.environ.get("REPORT_MINUTES") or "30")
+          NEWS_QUERY = os.environ.get("NEWS_QUERY") or "나스닥 OR 뉴욕증시 OR 미국증시"
           STATE_FILE = os.environ.get("STATE_FILE", "state.json")
           TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -60,13 +69,20 @@ jobs:
 
           KST = timezone(timedelta(hours=9))
           WEEKDAYS = "월화수목금토일"
-          BAR = 15 * 60                # 15분봉
-          DATA_DELAY = 10 * 60         # 야후 선물 시세 지연(약 10분)
-          LOOKBACK = 2 * 60 * 60       # 최근 2시간 안에 마감된 봉만 알림
-          HEARTBEAT_DAYS = 30          # GitHub 60일 비활성 정지 방지용 주기
-          ERROR_NOTICE_HOURS = 6       # 시세 오류 알림은 6시간에 한 번만
+          BAR = 15 * 60                 # 15분봉
+          REPORT = REPORT_MIN * 60      # 리포트 간격
+          DATA_DELAY = 10 * 60          # 야후 선물 시세 지연(약 10분)
+          LOOKBACK = 2 * 60 * 60        # 최근 2시간 안에 마감된 봉만 급등·급락 알림
+          REPORT_WAIT = 20 * 60         # 리포트 구간 마지막 봉이 늦게 들어오면 최대 20분 기다림
+          FLAT = 0.05                   # ±0.05% 미만은 보합
+          HEARTBEAT_DAYS = 30           # GitHub 60일 비활성 정지 방지
+          ERROR_NOTICE_HOURS = 6        # 시세 오류 알림은 6시간에 한 번만
           UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+          STOCKS = [("NVDA", "엔비디아"), ("AAPL", "애플"), ("MSFT", "마이크로소프트"),
+                    ("AMZN", "아마존"), ("GOOGL", "알파벳"), ("META", "메타"),
+                    ("AVGO", "브로드컴"), ("TSLA", "테슬라")]
 
 
           # ---------- 상태 ----------
@@ -85,49 +101,65 @@ jobs:
 
 
           # ---------- 네트워크 ----------
-          def http_get_json(url):
-              req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+          def http_get(url, timeout=20):
+              req = urllib.request.Request(url, headers={"User-Agent": UA})
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+
+          def http_get_json(url, timeout=20):
+              return json.loads(http_get(url, timeout).decode("utf-8"))
+
+
+          def _post_telegram(text, parse_html):
+              url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+              fields = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"}
+              if parse_html:
+                  fields["parse_mode"] = "HTML"
+              req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode())
               with urllib.request.urlopen(req, timeout=20) as r:
-                  return json.loads(r.read().decode("utf-8"))
+                  body = json.loads(r.read().decode("utf-8"))
+              if not body.get("ok"):
+                  raise RuntimeError(f"텔레그램 전송 실패: {body}")
 
 
           def send_telegram(text):
               if not TOKEN or not CHAT_ID:
                   raise RuntimeError("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 시크릿이 비어 있어요.")
-              url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-              data = urllib.parse.urlencode({"chat_id": CHAT_ID, "text": text,
-                                             "disable_web_page_preview": "true"}).encode()
-              req = urllib.request.Request(url, data=data)
               try:
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      body = json.loads(r.read().decode("utf-8"))
+                  _post_telegram(text, True)
               except urllib.error.HTTPError as e:
                   detail = e.read().decode("utf-8", "replace")[:300]
+                  if e.code == 400:  # HTML 형식 문제면 일반 글자로 다시 보냄
+                      plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+                      try:
+                          _post_telegram(plain, False)
+                          return
+                      except Exception as e2:  # noqa: BLE001
+                          detail += f" / 재전송 실패: {e2}"
                   raise RuntimeError(f"텔레그램 전송 실패 (HTTP {e.code}): {detail}") from None
               except urllib.error.URLError as e:
                   raise RuntimeError(f"텔레그램 연결 실패: {e.reason}") from None
-              if not body.get("ok"):
-                  raise RuntimeError(f"텔레그램 전송 실패: {body}")
 
 
-          def fetch_bars():
-              """야후 파이낸스에서 15분봉을 가져온다. [(ts, open, high, low, close), ...] 오래된 순."""
-              sym = urllib.parse.quote(SYMBOL)
+          def yahoo_chart(symbol, rng="2d", prepost=False, tries=3, timeout=20):
+              sym = urllib.parse.quote(symbol)
+              query = f"interval=15m&range={rng}" + ("&includePrePost=true" if prepost else "")
               last_err = None
-              for attempt in range(3):
+              for attempt in range(tries):
                   for host in ("query1", "query2"):
-                      url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}"
-                             f"?interval=15m&range=2d")
                       try:
-                          data = http_get_json(url)
-                          return parse_chart(data)
+                          return http_get_json(
+                              f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}?{query}", timeout)
                       except Exception as e:  # noqa: BLE001
                           last_err = e
-                  time.sleep(3 * (attempt + 1))
-              raise RuntimeError(f"시세 조회 실패: {last_err}")
+                  if attempt < tries - 1:
+                      time.sleep(3 * (attempt + 1))
+              raise RuntimeError(f"{symbol} 시세 조회 실패: {last_err}")
 
 
           def parse_chart(data):
+              """야후 응답 -> ([(ts, open, high, low, close), ...] 오래된 순, meta)"""
               chart = data.get("chart") or {}
               if chart.get("error"):
                   raise RuntimeError(f"야후 오류: {chart['error']}")
@@ -149,12 +181,83 @@ jobs:
               # 마지막 원소가 15분 경계에 맞지 않는 실시간 틱이면 제외
               if bars and bars[-1][0] % BAR != 0:
                   bars.pop()
-              if len(bars) < 2:
-                  raise RuntimeError("15분봉 데이터가 너무 적어요.")
-              return bars
+              return bars, res.get("meta") or {}
 
 
-          # ---------- 판단 ----------
+          def fetch_news(limit=3, max_age_h=3):
+              """구글 뉴스(한국어)에서 최근 증시 뉴스 제목을 가져온다. 실패하면 빈 목록."""
+              q = urllib.parse.quote(f"{NEWS_QUERY} when:{max_age_h}h")
+              url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
+              try:
+                  root = ET.fromstring(http_get(url, timeout=10))
+              except Exception as e:  # noqa: BLE001
+                  print(f"[참고] 뉴스 조회 실패: {e}")
+                  return []
+              now = datetime.fromtimestamp(time.time(), timezone.utc)
+              items = []
+              for it in root.iter("item"):
+                  title = (it.findtext("title") or "").strip()
+                  link = (it.findtext("link") or "").strip()
+                  src = (it.findtext("source") or "").strip()
+                  try:
+                      dt = parsedate_to_datetime(it.findtext("pubDate") or "")
+                  except (TypeError, ValueError):
+                      dt = None
+                  if not title:
+                      continue
+                  if src and title.endswith(" - " + src):
+                      title = title[: -(len(src) + 3)]
+                  if dt and (now - dt).total_seconds() > max_age_h * 3600:
+                      continue
+                  items.append((dt, title, src, link))
+              items.sort(key=lambda x: x[0] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+              return items[:limit]
+
+
+          class Market:
+              """한 번 실행하는 동안 가져온 시세를 재사용한다. 야후가 3번 연속 실패하면 나머지는 건너뜀."""
+
+              def __init__(self):
+                  self.cache = {}
+                  self.failures = 0
+                  self._news = None
+                  self._prev_close = "unset"
+
+              def bars(self, symbol, prepost=False):
+                  if symbol not in self.cache:
+                      if self.failures >= 3:
+                          self.cache[symbol] = []
+                      else:
+                          try:
+                              bars, _ = parse_chart(yahoo_chart(symbol, "2d", prepost, tries=1, timeout=8))
+                              self.cache[symbol] = bars
+                              self.failures = 0
+                          except Exception as e:  # noqa: BLE001
+                              print(f"[참고] {e}")
+                              self.failures += 1
+                              self.cache[symbol] = []
+                          time.sleep(0.3)
+                  return self.cache[symbol]
+
+              def news(self):
+                  if self._news is None:
+                      self._news = fetch_news()
+                  return self._news
+
+              def prev_close(self):
+                  """전일 종가(정산가) — 실패하면 None."""
+                  if self._prev_close == "unset":
+                      try:
+                          _, meta = parse_chart(yahoo_chart(SYMBOL, "1d", tries=1, timeout=8))
+                          v = meta.get("chartPreviousClose") or meta.get("previousClose")
+                          self._prev_close = float(v) if v else None
+                      except Exception as e:  # noqa: BLE001
+                          print(f"[참고] 전일 종가 조회 실패: {e}")
+                          self._prev_close = None
+                  return self._prev_close
+
+
+          # ---------- 계산 ----------
           def closed_bars(bars, now):
               """마감된 봉만 남긴다. 마지막 봉은 (봉 길이 + 데이터 지연)이 지나야 마감으로 본다."""
               out = list(bars)
@@ -163,25 +266,131 @@ jobs:
               return out
 
 
-          def find_drops(bars, now, last_alert_ts):
-              drops = []
+          def window_stats(bars, start, end):
+              """[start, end) 구간의 시작가·종가·등락률·고가·저가. 거래가 없으면 None."""
+              win = [b for b in bars if start <= b[0] < end]
+              if not win:
+                  return None
+              before = [b for b in bars if b[0] < start]
+              # 직전 거래가 2시간 넘게 떨어져 있으면(장 시작 직후 등) 구간 시가부터 계산
+              first = before[-1][4] if before and start - before[-1][0] <= 2 * 3600 else win[0][1]
+              last = win[-1][4]
+              return {"start": first, "end": last, "pct": (last - first) / first * 100,
+                      "hi": max(b[2] for b in win), "lo": min(b[3] for b in win),
+                      "last_ts": win[-1][0]}
+
+
+          def find_spikes(bars, now, last_ts):
+              spikes = []
               for prev, cur in zip(bars, bars[1:]):
-                  ts, _o, _h, _l, c = cur
-                  if ts <= last_alert_ts:
-                      continue
-                  if ts + BAR < now - LOOKBACK:
+                  ts, c = cur[0], cur[4]
+                  if ts <= last_ts or ts + BAR < now - LOOKBACK:
                       continue
                   pct = (c - prev[4]) / prev[4] * 100
-                  if pct <= -DROP_PCT:
-                      drops.append({"ts": ts, "prev_close": prev[4], "close": c, "pct": pct})
-              return drops
+                  if abs(pct) >= SPIKE_PCT:
+                      spikes.append({"ts": ts, "prev_close": prev[4], "close": c, "pct": pct})
+              return spikes
+
+
+          def report_window_end(closed, now, last_end, force=False):
+              """지금 보내야 할 30분 리포트 구간의 끝 시각. 보낼 게 없으면 None."""
+              if not closed:
+                  return None
+              if force:  # 테스트: 데이터가 있는 가장 최근 구간
+                  return (closed[-1][0] + BAR) // REPORT * REPORT
+              end = int((now - DATA_DELAY) // REPORT) * REPORT
+              if end <= last_end:
+                  return None
+              win = [b for b in closed if end - REPORT <= b[0] < end]
+              if not win:
+                  return None  # 휴장 시간
+              if win[-1][0] < end - BAR and now - end < REPORT_WAIT:
+                  return None  # 마지막 봉 데이터가 아직 안 들어옴 -> 다음 실행에서
+              return end
+
+
+          def build_context(mkt, start, end):
+              ctx = {"stocks": []}
+              # 금리·달러·VIX를 먼저(중요도 순), 그다음 대형 기술주
+              st = window_stats(mkt.bars("^TNX"), start, end)
+              if st:
+                  level, diff = st["end"], st["end"] - st["start"]
+                  if level > 20:  # 예전 표기(x10) 대비
+                      level, diff = level / 10, diff / 10
+                  ctx["tnx"] = (level, diff)
+              st = window_stats(mkt.bars("DX-Y.NYB"), start, end)
+              if st:
+                  ctx["dxy"] = st["pct"]
+              st = window_stats(mkt.bars("^VIX"), start, end)
+              if st:
+                  ctx["vix"] = st["pct"]
+              for sym, name in STOCKS:
+                  st = window_stats(mkt.bars(sym, prepost=True), start, end)
+                  if st:
+                      ctx["stocks"].append((name, st["pct"]))
+              ctx["stocks"].sort(key=lambda x: -abs(x[1]))
+              return ctx
+
+
+          def guess_reasons(nq_pct, ctx):
+              """함께 움직인 지표로 사유를 추정한다(확정된 원인이 아닌 참고용)."""
+              if abs(nq_pct) < FLAT:
+                  return ["큰 재료 없이 보합 흐름"]
+              up = nq_pct > 0
+              word = "상승" if up else "하락"
+              reasons = []
+              movers = ctx.get("stocks") or []
+              if movers:
+                  avg = sum(p for _, p in movers) / len(movers)
+                  same = [m for m in movers if (m[1] > 0) == up and abs(m[1]) >= 0.3]
+                  if abs(avg) >= 0.15 and (avg > 0) == up:
+                      top = same[0] if same else movers[0]
+                      reasons.append(f"대형 기술주 동반 {word} (평균 {avg:+.2f}%, {top[0]} {top[1]:+.2f}%)")
+                  elif same and abs(same[0][1]) >= 1.0:
+                      reasons.append(f"{same[0][0]} {same[0][1]:+.2f}% 움직임이 지수를 끌어{'올림' if up else '내림'}")
+              if "tnx" in ctx:
+                  d = ctx["tnx"][1]
+                  if d >= 0.02 and not up:
+                      reasons.append(f"미 국채 10년물 금리 상승({d:+.2f}%p) → 기술주 부담")
+                  elif d <= -0.02 and up:
+                      reasons.append(f"미 국채 10년물 금리 하락({d:+.2f}%p) → 기술주에 우호적")
+              if "vix" in ctx:
+                  v = ctx["vix"]
+                  if v >= 3 and not up:
+                      reasons.append(f"공포지수 VIX 상승({v:+.1f}%) → 위험 회피 심리")
+                  elif v <= -3 and up:
+                      reasons.append(f"공포지수 VIX 하락({v:+.1f}%) → 위험 선호 회복")
+              if "dxy" in ctx:
+                  d = ctx["dxy"]
+                  if d >= 0.15 and not up:
+                      reasons.append(f"달러 강세({d:+.2f}%) → 위험자산 부담")
+                  elif d <= -0.15 and up:
+                      reasons.append(f"달러 약세({d:+.2f}%) → 위험자산 선호")
+              if not reasons:
+                  if not movers and not any(k in ctx for k in ("tnx", "dxy", "vix")):
+                      reasons.append("지표 데이터를 가져오지 못해 사유를 추정하지 못했어요")
+                  else:
+                      reasons.append("함께 본 지표에서는 뚜렷한 원인이 안 보여요. 수급이나 뉴스 영향일 수 있어요")
+              return reasons
 
 
           # ---------- 메시지 ----------
-          def fmt_time(ts):
-              d = datetime.fromtimestamp(ts, KST)
-              e = datetime.fromtimestamp(ts + BAR, KST)
+          def esc(s):
+              return html.escape(str(s), quote=False)
+
+
+          def fmt_range(start, end):
+              d = datetime.fromtimestamp(start, KST)
+              e = datetime.fromtimestamp(end, KST)
               return f"{d:%m/%d}({WEEKDAYS[d.weekday()]}) {d:%H:%M}~{e:%H:%M}"
+
+
+          def direction(pct):
+              if pct >= FLAT:
+                  return "▲ 상승"
+              if pct <= -FLAT:
+                  return "▼ 하락"
+              return "― 보합"
 
 
           def change_over(bars, n):
@@ -191,28 +400,80 @@ jobs:
               return (b - a) / a * 100
 
 
-          def build_alert(drops, all_bars, closed):
-              lines = ["🔻 나스닥100 선물 15분봉 하락"]
-              for d in drops[-3:]:
-                  lines.append(f"{fmt_time(d['ts'])}  {d['pct']:+.2f}%")
-                  lines.append(f"  {d['prev_close']:,.2f} → {d['close']:,.2f}")
+          def context_lines(ctx, nq_pct, news):
+              lines = ["", "🧭 <b>추정 사유</b>"]
+              lines += [f"· {esc(r)}" for r in guess_reasons(nq_pct, ctx)]
+              ind = []
+              if ctx.get("stocks"):
+                  ind.append(" · ".join(f"{esc(n)} {p:+.2f}%" for n, p in ctx["stocks"][:4]))
+              macro = []
+              if "tnx" in ctx:
+                  macro.append(f"미10년물 {ctx['tnx'][0]:.2f}%({ctx['tnx'][1]:+.2f}%p)")
+              if "dxy" in ctx:
+                  macro.append(f"달러 {ctx['dxy']:+.2f}%")
+              if "vix" in ctx:
+                  macro.append(f"VIX {ctx['vix']:+.1f}%")
+              if macro:
+                  ind.append(" · ".join(macro))
+              if ind:
+                  lines += ["", "📈 <b>함께 본 지표</b>"] + ind
+              if news:
+                  lines += ["", "📰 <b>최근 뉴스</b>"]
+                  for dt, title, src, link in news:
+                      t = title if len(title) <= 60 else title[:58] + "…"
+                      meta = ", ".join(x for x in (src, dt.astimezone(KST).strftime("%H:%M") if dt else "") if x)
+                      label = f"<a href=\"{html.escape(link, quote=True)}\">{esc(t)}</a>" if link else esc(t)
+                      lines.append(f"· {label}" + (f" ({esc(meta)})" if meta else ""))
+              return lines
+
+
+          def build_report(end, closed, all_bars, mkt):
+              start = end - REPORT
+              st = window_stats(closed, start, end)
+              if not st:
+                  return None
+              lines = [f"📊 <b>나스닥100 선물 {REPORT_MIN}분 리포트</b>",
+                       fmt_range(start, end),
+                       f"<b>{direction(st['pct'])} {st['pct']:+.2f}%</b>  {st['start']:,.2f} → {st['end']:,.2f}"]
+              extra = [f"고가 {st['hi']:,.2f} · 저가 {st['lo']:,.2f}"]
+              prev = mkt.prev_close()
+              if prev:
+                  extra.append(f"전일 대비 {(all_bars[-1][4] - prev) / prev * 100:+.2f}%")
+              lines.append(" · ".join(extra))
+              lines += context_lines(build_context(mkt, start, end), st["pct"], mkt.news())
+              lines += ["", "<i>야후 NQ=F(약 10분 지연) · 사유는 지표로 추정한 참고용</i>"]
+              return "\n".join(lines)
+
+
+          def build_spike(spikes, all_bars, closed, mkt):
+              last = spikes[-1]
+              up = last["pct"] > 0
+              head = "🚨🔺 <b>급등</b>" if up else "🚨🔻 <b>급락</b>"
+              lines = [f"{head} 나스닥100 선물 15분봉 <b>{last['pct']:+.2f}%</b>"]
+              for s in spikes[-3:]:
+                  lines.append(f"{fmt_range(s['ts'], s['ts'] + BAR)}  {s['pct']:+.2f}%  "
+                               f"{s['prev_close']:,.2f} → {s['close']:,.2f}")
               hour = change_over(closed, 4)
+              tail = [f"현재가 {all_bars[-1][4]:,.2f}"]
               if hour is not None:
-                  lines.append(f"최근 1시간: {hour:+.2f}%")
-              lines.append(f"현재가: {all_bars[-1][4]:,.2f}")
-              lines.append(f"(기준 -{DROP_PCT:g}% · 야후 {SYMBOL}, 약 10분 지연)")
+                  tail.insert(0, f"최근 1시간 {hour:+.2f}%")
+              lines.append(" · ".join(tail))
+              ctx = build_context(mkt, last["ts"], last["ts"] + BAR)
+              lines += context_lines(ctx, last["pct"], mkt.news()[:2])
+              lines += ["", f"<i>기준 ±{SPIKE_PCT:g}% · 야후 NQ=F(약 10분 지연)</i>"]
               return "\n".join(lines)
 
 
           def build_test(all_bars, closed):
-              last = closed[-1]
-              prev = closed[-2]
+              last, prev = closed[-1], closed[-2]
               pct = (last[4] - prev[4]) / prev[4] * 100
               return "\n".join([
-                  "✅ 나스닥 알림봇 연결 성공",
-                  f"현재가: {all_bars[-1][4]:,.2f}",
-                  f"마지막 15분봉 {fmt_time(last[0])}: {pct:+.2f}%",
-                  f"15분봉이 -{DROP_PCT:g}% 이상 떨어지면 알려드릴게요.",
+                  "✅ <b>나스닥 알림봇 연결 성공</b>",
+                  f"현재가 {all_bars[-1][4]:,.2f}",
+                  f"마지막 15분봉 {fmt_range(last[0], last[0] + BAR)}: {pct:+.2f}%",
+                  f"· {REPORT_MIN}분마다 상승/하락 리포트를 보내요",
+                  f"· 15분봉이 ±{SPIKE_PCT:g}% 이상 움직이면 바로 알려요",
+                  "아래에 리포트 예시를 보내드릴게요.",
               ])
 
 
@@ -224,27 +485,31 @@ jobs:
 
               # GitHub는 60일 동안 저장소 변화가 없으면 예약 실행을 멈춘다 -> 30일마다 기록 갱신
               today = datetime.now(KST).date()
-              hb = state.get("heartbeat")
               try:
-                  hb_date = datetime.strptime(hb, "%Y-%m-%d").date() if hb else None
+                  hb = datetime.strptime(state.get("heartbeat", ""), "%Y-%m-%d").date()
               except ValueError:
-                  hb_date = None
-              if hb_date is None or (today - hb_date).days >= HEARTBEAT_DAYS:
+                  hb = None
+              if hb is None or (today - hb).days >= HEARTBEAT_DAYS:
                   state["heartbeat"] = today.isoformat()
+                  changed = True
+              if "last_alert_ts" in state:  # 이전 버전 기록 이어받기
+                  state.setdefault("last_spike_ts", state["last_alert_ts"])
+                  del state["last_alert_ts"]
                   changed = True
 
               try:
-                  bars = fetch_bars()
+                  bars, _ = parse_chart(yahoo_chart(SYMBOL, "2d"))
+                  if len(bars) < 2:
+                      raise RuntimeError("15분봉 데이터가 너무 적어요.")
               except Exception as e:  # noqa: BLE001
                   print(f"[경고] {e}")
                   if TEST_MODE:
-                      send_telegram(f"⚠️ 나스닥 알림봇: 시세를 가져오지 못했어요.\n{e}")
+                      send_telegram(f"⚠️ 나스닥 알림봇: 시세를 가져오지 못했어요.\n{esc(e)}")
                       save_state(state)
                       return 1
-                  last_notice = float(state.get("last_error_notice", 0))
-                  if now - last_notice >= ERROR_NOTICE_HOURS * 3600:
+                  if now - float(state.get("last_error_notice", 0)) >= ERROR_NOTICE_HOURS * 3600:
                       send_telegram("⚠️ 나스닥 알림봇: 시세를 가져오지 못했어요. "
-                                    "15분마다 계속 다시 시도해요.\n" + str(e)[:200])
+                                    "15분마다 계속 다시 시도해요.\n" + esc(str(e)[:200]))
                       state["last_error_notice"] = now
                       changed = True
                   if changed:
@@ -258,24 +523,35 @@ jobs:
                       save_state(state)
                   return 0
 
-              if TEST_MODE:
-                  send_telegram(build_test(bars, closed))
-                  print("테스트 메시지를 보냈어요.")
+              mkt = Market()
+              try:
+                  if TEST_MODE:
+                      send_telegram(build_test(bars, closed))
+                      print("테스트 메시지를 보냈어요.")
 
-              last_alert_ts = int(state.get("last_alert_ts", 0))
-              drops = find_drops(closed, now, last_alert_ts)
-              if drops:
-                  send_telegram(build_alert(drops, bars, closed))
-                  state["last_alert_ts"] = drops[-1]["ts"]
-                  changed = True
-                  print(f"하락 알림 {len(drops)}건을 보냈어요.")
-              else:
-                  last = closed[-1]
-                  pct = (last[4] - closed[-2][4]) / closed[-2][4] * 100
-                  print(f"알림 없음. 마지막 마감 봉 {fmt_time(last[0])} {pct:+.2f}%")
+                  # 1) 급등·급락
+                  spikes = find_spikes(closed, now, int(state.get("last_spike_ts", 0)))
+                  if spikes:
+                      send_telegram(build_spike(spikes, bars, closed, mkt))
+                      state["last_spike_ts"] = spikes[-1]["ts"]
+                      changed = True
+                      print(f"급등·급락 알림 {len(spikes)}건을 보냈어요.")
 
-              if changed:
-                  save_state(state)
+                  # 2) 30분 리포트
+                  last_end = int(state.get("last_report_end", 0))
+                  end = report_window_end(closed, now, last_end, force=TEST_MODE)
+                  if end:
+                      msg = build_report(end, closed, bars, mkt)
+                      if msg:
+                          send_telegram(msg)
+                          state["last_report_end"] = max(last_end, end)
+                          changed = True
+                          print(f"리포트를 보냈어요: {fmt_range(end - REPORT, end)}")
+                  elif not spikes:
+                      print("이번에는 보낼 알림이 없어요.")
+              finally:
+                  if changed:
+                      save_state(state)
               return 0
 
 
